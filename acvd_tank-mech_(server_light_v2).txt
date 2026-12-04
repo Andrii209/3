@@ -21,9 +21,8 @@
 @persist TerrainLerp TerrainAirLerp TerrainMaxTilt TerrainPitch TerrainRoll FootTravelDown FootTravelUp TerrainWorldOnly GroundWorldOnly
 @persist HullEnable HullLen HullWid HullH HullLift HullFwd HullLook HullBrake
 @persist CurBase:entity RebasePhase PendingBase:entity RigFilter:array
-@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist AirVX AirVY AirVZ LastHErr GroundTimer MissN
+@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist ReachOK GravityOn
 @persist [HP HLA HLH HLT HLF HRA HRH HRT HRF HGR HGL HT]:entity
-@persist GroundCarry
 @trigger none
 
 # ================= OPTIMIZATION NOTES =================
@@ -34,21 +33,7 @@
 # - Quaternion slerp replaced by an angle-space lerp; shoulder slew only on camera move.
 # - Yaw basis, speed, angular velocity, tilt trig and ranger entity are reused.
 # - Control flow uses the canonical `} elseif` / `} else` form from the Wiremod wiki.
-#
-# MOVEMENT FIXES (v3):
-# - Ground state is geometric (hit inside StandHeight+18) with a 3-scan grace period on
-#   losing the floor, so a curb edge cannot flicker it and the mech can never hang with
-#   gravity disabled. Acquisition ignores vertical speed so a fast landing still grabs.
-# - Ground is probed every tick while airborne and the fall speed is capped to 90 on
-#   touchdown, so the mech can no longer tunnel through the floor.
-# - Ground-entity carry velocity is clamped; a fast prop/platform no longer flings the mech.
-# - Carry velocity now fades out over 0.6 s when the ranger momentarily loses the ground,
-#   instead of dropping to zero (that zero-gap was the "jump forward and up" while climbing).
-# - Stand force is a capped 6x UP-ONLY spring (a downward term pinned the chassis to the
-#   floor on uneven ground), and vertical damping is a moderate 1.6 while grounded.
-# - Ground is probed every tick unless the mech is standing still, so the spring never
-#   reacts to a stale distance (that was the shaking while driving).
-# Tuning values and visible behaviour are otherwise unchanged.
+# Tuning values and visible behaviour are unchanged.
 
 # ================= FUNCTIONS =================
 function angle slewAng(Cur:angle, Tar:angle, Rate, DD) {
@@ -263,11 +248,6 @@ if (first() | dupefinished()) {
     SlowN = 19
     GndN = 0
     GWorld = 1
-    AirVX = 0
-    AirVY = 0
-    AirVZ = 0
-    GroundCarry = 0
-    On_Ground = 0
     GNrm = vec(0,0,1)
     GVel = vec(0)
     GHit = vec(0)
@@ -298,9 +278,8 @@ if (first() | dupefinished()) {
     StandHeight = (Height+4)*1.1
     Dist = StandHeight
     StandDist = StandHeight
-    LastHErr = 0
-    GroundTimer = 0
-    MissN = 0
+    ReachOK = 0
+    GravityOn = 0
     Length_A2 = Length_A*Length_A
     Length_B2 = Length_B*Length_B
     Length_AB = Length_A + Length_B
@@ -524,9 +503,6 @@ if (first() | dupefinished()) {
     GndN = GndN + 1
     local DoGround = !Idle
     if (GndN >= 4) { GndN = 0 DoGround = 1 }
-    # Probe every tick unless the mech is sitting still on the ground. Sampling the floor at
-    # 5 Hz made the stand force react to a stale distance, which read as constant jitter.
-    if (!On_Ground | HasMoveInput) { DoGround = 1 }
 
     if (RebasePhase == 0) {
         if (changed(SwapBase) & SwapBase & NewBase & (NewBase != CurBase)) {
@@ -549,7 +525,8 @@ if (first() | dupefinished()) {
         CurBase = PendingBase
         Mass = CurBase:mass()
         CurBase:propInertia(vec(3500,3500,3500))
-        CurBase:propGravity(!On_Ground)
+        GravityOn = !On_Ground | !ReachOK
+        CurBase:propGravity(GravityOn)
         if (Seat:driver():isPlayer()) { CurBase:propFreeze(0) }
         OldBase:propFreeze(1)
         CamFilter:clear()
@@ -620,27 +597,23 @@ if (first() | dupefinished()) {
         local GVL = GVel:length()
         if (GVL > 120) { GVel = GVel*(120/GVL) }
         GWorld = !GE
-        # Ground test: tight geometry (so the mech never "hangs" with gravity off) plus a
-        # short grace period on losing the floor, so a curb edge cannot flicker the state.
-        # Acquisition has no velocity gate - a fast landing must grab immediately, otherwise
-        # the stand force never engages and the mech sinks through the floor.
-        local NewOG = On_Ground
-        if (GR:hit() & (Dist < StandHeight + 18)) {
-            MissN = 0
-            NewOG = 1
-        } else {
-            MissN = MissN + 1
-            if (MissN > 2) { NewOG = 0 }
+        local GroundBand = On_Ground ? (StandHeight + 35) : (StandHeight + 25)
+        local NewOG = GR:hit() & (Dist < GroundBand)
+        # The stand spring may only push while the floor is within reach. Without this the
+        # spring stayed loaded while the mech hung above a curb drop, and every
+        # grounded/airborne flap fired another full-force push -> it lit off upward.
+        ReachOK = GR:hit() & (Dist < StandHeight + 10)
+        # Gravity is only suspended while the spring can actually hold the mech; otherwise the
+        # chassis is free to fall off a curb like a normal object instead of gliding up.
+        local WantGravity = !On_Ground | !ReachOK
+        if (WantGravity != GravityOn) {
+            GravityOn = WantGravity
+            CurBase:propGravity(WantGravity)
         }
         if (NewOG != On_Ground) {
             On_Ground = NewOG
-            CurBase:propGravity(!On_Ground)
             if (Idle) { Idle = 0 CurBase:propFreeze(0) }
             if (On_Ground) {
-                # Kill the fall before the spring takes over, otherwise the mech keeps its
-                # downward speed and tunnels through thin floors.
-                local FV = CurBase:vel()
-                if (FV:z() < -90) { CurBase:propSetVelocity(vec(FV:x(), FV:y(), -90)) }
                 local FallDistance = MaxFallZ - BasePos:z()
                 if (((FallDistance > FallFXHeight) | (-Vel:z() > FallFXSpeed)) & (Curtime > (LastLandTime + LandingFXCooldown))) {
                     LastLandTime = Curtime
@@ -656,7 +629,8 @@ if (first() | dupefinished()) {
         if (HasMoveInput | !On_Ground | (abs(StandHeight - StandDist) > 4)) {
             Idle = 0
             CurBase:propFreeze(0)
-            CurBase:propGravity(!On_Ground)
+            GravityOn = !On_Ground | !ReachOK
+            CurBase:propGravity(GravityOn)
             CamDirty = 1
         }
     } elseif (IdleLock & !HasMoveInput & On_Ground) {
@@ -775,43 +749,19 @@ if (first() | dupefinished()) {
         holoAng(1, ang(TerrainPitch, ChassisYaw, TerrainRoll))
         # Torso angle is already set by the visual tick, no need to duplicate it here.
 
-        # Height error drives the stand force. The error is dead-banded (1 unit) and its
-        # rate is limited so a ranger spike cannot inject a vertical impulse; the force is
-        # also capped. This removes the random "jump forward and up" while climbing.
-        # The spring only PUSHES UP. Pulling down when StandDist > StandHeight pinned the
-        # chassis to the floor as soon as the mech moved over uneven ground.
-        local HErr = clamp(StandHeight - StandDist, 0, 25)
-        if (HErr < 1) { HErr = 0 }
-        LastHErr = HErr
-        local Stand_Force = vec(0,0,clamp(HErr*6, 0, 60))*On_Ground
-        # Lateral carry of the moving ground, with air carry-through: when the mech is
-        # momentarily detached (step down/up) the previous ground velocity fades out
-        # instead of dropping to zero, so it no longer launches straight up.
-        local CurCarry = GVel
-        if (On_Ground) {
-            AirVX = CurCarry:x()
-            AirVY = CurCarry:y()
-            AirVZ = CurCarry:z()
-            GroundCarry = 1
-            GroundTimer = 0
-        } elseif (GroundCarry) {
-            GroundTimer = GroundTimer + Dt
-            local Fade = clamp(1 - GroundTimer/0.6, 0, 1)
-            CurCarry = vec(AirVX*Fade, AirVY*Fade, AirVZ*Fade)
-            if (GroundTimer > 0.6) { GroundCarry = 0 }
-        } else {
-            CurCarry = vec(0)
-        }
+        # Uses the raw distance, not the lagging StandDist: the smoothed value fell behind
+        # while driving, so the spring kept over/under-correcting and the chassis bobbed.
+        local HErr = StandHeight - Dist
+        if (abs(HErr) < 1) { HErr = 0 }
+        # Bounded: an uncapped error (100+ units right after a drop) became a launch impulse.
+        local Stand_Force = vec(0,0,clamp(HErr*5, -120, 120))*On_Ground*ReachOK
         local DampXY = HasMoveInput ? Move_Damping : Coast_Damping
-        # Ground damping only bleeds off the lift/drop velocity that the spring and Carry
-        # velocity keep feeding. It is not a clamp: too much here froze the chassis and beat
-        # against the spring, which showed up as shaking while driving.
-        local DampZ = On_Ground ? 1.6 : 0.1
+        local DampZ = 0.1 + 0.8*On_Ground
         local Damping_Force = -Vel*vec(DampXY, DampXY, DampZ)
         local MoveScale = (MoveLen2 > 0) ? CurrentMoveSpeed*MoveMag/MoveLen2 : 0
         local Move_Force = MoveVec*MoveScale
         local AE = CurBase:toLocal(ang(TerrainPitch, ChassisYaw, TerrainRoll))
-        CurBase:applyForce((CurCarry + Stand_Force + Damping_Force + Move_Force)*Mass)
+        CurBase:applyForce((GVel + Stand_Force + Damping_Force + Move_Force)*Mass)
         CurBase:applyAngForce((ang(angnorm(AE:pitch()), angnorm(AE:yaw()), angnorm(AE:roll()))*45 - AngVel*10)*Mass)
 
         # ---- :    ,   ----
