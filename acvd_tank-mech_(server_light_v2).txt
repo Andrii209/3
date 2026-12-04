@@ -21,7 +21,7 @@
 @persist TerrainLerp TerrainAirLerp TerrainMaxTilt TerrainPitch TerrainRoll FootTravelDown FootTravelUp TerrainWorldOnly GroundWorldOnly
 @persist HullEnable HullLen HullWid HullH HullLift HullFwd HullLook HullBrake
 @persist CurBase:entity RebasePhase PendingBase:entity RigFilter:array
-@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist AirVX AirVY AirVZ LastHErr GroundTimer
+@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist AirVX AirVY AirVZ LastHErr GroundTimer MissN
 @persist [HP HLA HLH HLT HLF HRA HRH HRT HRF HGR HGL HT]:entity
 @persist GroundCarry
 @trigger none
@@ -36,13 +36,16 @@
 # - Control flow uses the canonical `} elseif` / `} else` form from the Wiremod wiki.
 #
 # MOVEMENT FIXES (v3):
-# - Ground state uses a wide release band (StandHeight+60) so stepping off a curb cannot
-#   flip grounded/airborne. Each flip re-applied gravity and pumped the stand force,
-#   which sent the mech flying up to the map ceiling.
+# - Ground state is geometric (hit inside StandHeight+18) with a 3-scan grace period on
+#   losing the floor, so a curb edge cannot flicker it and the mech can never hang with
+#   gravity disabled. Acquisition ignores vertical speed so a fast landing still grabs.
+# - Ground is probed every tick while airborne and the fall speed is capped to 90 on
+#   touchdown, so the mech can no longer tunnel through the floor.
 # - Ground-entity carry velocity is clamped; a fast prop/platform no longer flings the mech.
 # - Carry velocity now fades out over 0.6 s when the ranger momentarily loses the ground,
 #   instead of dropping to zero (that zero-gap was the "jump forward and up" while climbing).
-# - Stand force is capped and its error rate limited, so ranger noise cannot add impulses.
+# - Stand force is a capped 6x spring with no derivative term (that term pumped energy up
+#   and made the mech levitate), and vertical damping is 3.0 while grounded.
 # Tuning values and visible behaviour are otherwise unchanged.
 
 # ================= FUNCTIONS =================
@@ -295,6 +298,7 @@ if (first() | dupefinished()) {
     StandDist = StandHeight
     LastHErr = 0
     GroundTimer = 0
+    MissN = 0
     Length_A2 = Length_A*Length_A
     Length_B2 = Length_B*Length_B
     Length_AB = Length_A + Length_B
@@ -518,6 +522,9 @@ if (first() | dupefinished()) {
     GndN = GndN + 1
     local DoGround = !Idle
     if (GndN >= 4) { GndN = 0 DoGround = 1 }
+    # While airborne the ground is probed every tick: a fast fall would otherwise travel
+    # ~100 units between probes and punch straight through the floor.
+    if (!On_Ground) { DoGround = 1 }
 
     if (RebasePhase == 0) {
         if (changed(SwapBase) & SwapBase & NewBase & (NewBase != CurBase)) {
@@ -611,17 +618,27 @@ if (first() | dupefinished()) {
         local GVL = GVel:length()
         if (GVL > 120) { GVel = GVel*(120/GVL) }
         GWorld = !GE
-        # Ground test with hysteresis: stay grounded until the floor is clearly gone (+60),
-        # and only re-acquire when close AND not already flying up. This stops the rapid
-        # grounded/airborne flip that toggled gravity and pumped the support force.
-        local StayOG = (Dist < StandHeight + 60)
-        local GrabOG = (Dist < StandHeight + 25) & (-Vel:z() < 60)
-        local NewOG = GR:hit() & (On_Ground ? StayOG : GrabOG)
+        # Ground test: tight geometry (so the mech never "hangs" with gravity off) plus a
+        # short grace period on losing the floor, so a curb edge cannot flicker the state.
+        # Acquisition has no velocity gate - a fast landing must grab immediately, otherwise
+        # the stand force never engages and the mech sinks through the floor.
+        local NewOG = On_Ground
+        if (GR:hit() & (Dist < StandHeight + 18)) {
+            MissN = 0
+            NewOG = 1
+        } else {
+            MissN = MissN + 1
+            if (MissN > 2) { NewOG = 0 }
+        }
         if (NewOG != On_Ground) {
             On_Ground = NewOG
             CurBase:propGravity(!On_Ground)
             if (Idle) { Idle = 0 CurBase:propFreeze(0) }
             if (On_Ground) {
+                # Kill the fall before the spring takes over, otherwise the mech keeps its
+                # downward speed and tunnels through thin floors.
+                local FV = CurBase:vel()
+                if (FV:z() < -90) { CurBase:propSetVelocity(vec(FV:x(), FV:y(), -90)) }
                 local FallDistance = MaxFallZ - BasePos:z()
                 if (((FallDistance > FallFXHeight) | (-Vel:z() > FallFXSpeed)) & (Curtime > (LastLandTime + LandingFXCooldown))) {
                     LastLandTime = Curtime
@@ -759,13 +776,12 @@ if (first() | dupefinished()) {
         # Height error drives the stand force. The error is dead-banded (1 unit) and its
         # rate is limited so a ranger spike cannot inject a vertical impulse; the force is
         # also capped. This removes the random "jump forward and up" while climbing.
-        local HErr = clamp(StandHeight - StandDist, -30, 30)
+        local HErr = clamp(StandHeight - StandDist, -25, 25)
         if (abs(HErr) < 1) { HErr = 0 }
-        local HStep = clamp(HErr - LastHErr, -4, 4)
         LastHErr = HErr
-        # Damped spring: proportional term + rate limiting + vertical velocity damping, capped.
-        # Without the cap a near hit (curb edge under the mech) produced a huge upward force.
-        local Stand_Force = vec(0,0,clamp(HErr*4 + HStep*18 - Vel:z()*0.7, -80, 80))*On_Ground
+        # Plain bounded spring. No derivative term: it pumped energy upward while gravity was
+        # disabled on the ground, which made the mech slowly levitate when it drove off.
+        local Stand_Force = vec(0,0,clamp(HErr*6, -60, 60))*On_Ground
         # Lateral carry of the moving ground, with air carry-through: when the mech is
         # momentarily detached (step down/up) the previous ground velocity fades out
         # instead of dropping to zero, so it no longer launches straight up.
@@ -785,7 +801,9 @@ if (first() | dupefinished()) {
             CurCarry = vec(0)
         }
         local DampXY = HasMoveInput ? Move_Damping : Coast_Damping
-        local DampZ = 0.1 + 0.8*On_Ground
+        # Heavy vertical damping on the ground: with gravity disabled there, this is what
+        # stops residual upward velocity from lifting the mech off its stance.
+        local DampZ = On_Ground ? 3.0 : 0.1
         local Damping_Force = -Vel*vec(DampXY, DampXY, DampZ)
         local MoveScale = (MoveLen2 > 0) ? CurrentMoveSpeed*MoveMag/MoveLen2 : 0
         local Move_Force = MoveVec*MoveScale
