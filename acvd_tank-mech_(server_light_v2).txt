@@ -21,8 +21,9 @@
 @persist TerrainLerp TerrainAirLerp TerrainMaxTilt TerrainPitch TerrainRoll FootTravelDown FootTravelUp TerrainWorldOnly GroundWorldOnly
 @persist HullEnable HullLen HullWid HullH HullLift HullFwd HullLook HullBrake
 @persist CurBase:entity RebasePhase PendingBase:entity RigFilter:array
-@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist
+@persist Idle IdleLock CamDirty CamMoved SlowN GndN FilterDirty HullHitUntil EngineVolLast SlideVolLast SlidePitchLast SpeedRef MinNZ SinTilt StandDist AirVX AirVY AirVZ LastHErr GroundTimer
 @persist [HP HLA HLH HLT HLF HRA HRH HRT HRF HGR HGL HT]:entity
+@persist GroundCarry
 @trigger none
 
 # ================= OPTIMIZATION NOTES =================
@@ -33,7 +34,16 @@
 # - Quaternion slerp replaced by an angle-space lerp; shoulder slew only on camera move.
 # - Yaw basis, speed, angular velocity, tilt trig and ranger entity are reused.
 # - Control flow uses the canonical `} elseif` / `} else` form from the Wiremod wiki.
-# Tuning values and visible behaviour are unchanged.
+#
+# MOVEMENT FIXES (v3):
+# - Ground state uses a wide release band (StandHeight+60) so stepping off a curb cannot
+#   flip grounded/airborne. Each flip re-applied gravity and pumped the stand force,
+#   which sent the mech flying up to the map ceiling.
+# - Ground-entity carry velocity is clamped; a fast prop/platform no longer flings the mech.
+# - Carry velocity now fades out over 0.6 s when the ranger momentarily loses the ground,
+#   instead of dropping to zero (that zero-gap was the "jump forward and up" while climbing).
+# - Stand force is capped and its error rate limited, so ranger noise cannot add impulses.
+# Tuning values and visible behaviour are otherwise unchanged.
 
 # ================= FUNCTIONS =================
 function angle slewAng(Cur:angle, Tar:angle, Rate, DD) {
@@ -248,6 +258,11 @@ if (first() | dupefinished()) {
     SlowN = 19
     GndN = 0
     GWorld = 1
+    AirVX = 0
+    AirVY = 0
+    AirVZ = 0
+    GroundCarry = 0
+    On_Ground = 0
     GNrm = vec(0,0,1)
     GVel = vec(0)
     GHit = vec(0)
@@ -278,6 +293,8 @@ if (first() | dupefinished()) {
     StandHeight = (Height+4)*1.1
     Dist = StandHeight
     StandDist = StandHeight
+    LastHErr = 0
+    GroundTimer = 0
     Length_A2 = Length_A*Length_A
     Length_B2 = Length_B*Length_B
     Length_AB = Length_A + Length_B
@@ -591,9 +608,15 @@ if (first() | dupefinished()) {
         GHit = GR:pos()
         local GE = GR:entity()
         GVel = GE:vel()*GroundVelScale
+        local GVL = GVel:length()
+        if (GVL > 120) { GVel = GVel*(120/GVL) }
         GWorld = !GE
-        local GroundBand = On_Ground ? (StandHeight + 35) : (StandHeight + 25)
-        local NewOG = GR:hit() & (Dist < GroundBand)
+        # Ground test with hysteresis: stay grounded until the floor is clearly gone (+60),
+        # and only re-acquire when close AND not already flying up. This stops the rapid
+        # grounded/airborne flip that toggled gravity and pumped the support force.
+        local StayOG = (Dist < StandHeight + 60)
+        local GrabOG = (Dist < StandHeight + 25) & (-Vel:z() < 60)
+        local NewOG = GR:hit() & (On_Ground ? StayOG : GrabOG)
         if (NewOG != On_Ground) {
             On_Ground = NewOG
             CurBase:propGravity(!On_Ground)
@@ -733,16 +756,41 @@ if (first() | dupefinished()) {
         holoAng(1, ang(TerrainPitch, ChassisYaw, TerrainRoll))
         # Torso angle is already set by the visual tick, no need to duplicate it here.
 
-        local HErr = StandHeight - StandDist
+        # Height error drives the stand force. The error is dead-banded (1 unit) and its
+        # rate is limited so a ranger spike cannot inject a vertical impulse; the force is
+        # also capped. This removes the random "jump forward and up" while climbing.
+        local HErr = clamp(StandHeight - StandDist, -30, 30)
         if (abs(HErr) < 1) { HErr = 0 }
-        local Stand_Force = vec(0,0,HErr*5)*On_Ground
+        local HStep = clamp(HErr - LastHErr, -4, 4)
+        LastHErr = HErr
+        # Damped spring: proportional term + rate limiting + vertical velocity damping, capped.
+        # Without the cap a near hit (curb edge under the mech) produced a huge upward force.
+        local Stand_Force = vec(0,0,clamp(HErr*4 + HStep*18 - Vel:z()*0.7, -80, 80))*On_Ground
+        # Lateral carry of the moving ground, with air carry-through: when the mech is
+        # momentarily detached (step down/up) the previous ground velocity fades out
+        # instead of dropping to zero, so it no longer launches straight up.
+        local CurCarry = GVel
+        if (On_Ground) {
+            AirVX = CurCarry:x()
+            AirVY = CurCarry:y()
+            AirVZ = CurCarry:z()
+            GroundCarry = 1
+            GroundTimer = 0
+        } elseif (GroundCarry) {
+            GroundTimer = GroundTimer + Dt
+            local Fade = clamp(1 - GroundTimer/0.6, 0, 1)
+            CurCarry = vec(AirVX*Fade, AirVY*Fade, AirVZ*Fade)
+            if (GroundTimer > 0.6) { GroundCarry = 0 }
+        } else {
+            CurCarry = vec(0)
+        }
         local DampXY = HasMoveInput ? Move_Damping : Coast_Damping
         local DampZ = 0.1 + 0.8*On_Ground
         local Damping_Force = -Vel*vec(DampXY, DampXY, DampZ)
         local MoveScale = (MoveLen2 > 0) ? CurrentMoveSpeed*MoveMag/MoveLen2 : 0
         local Move_Force = MoveVec*MoveScale
         local AE = CurBase:toLocal(ang(TerrainPitch, ChassisYaw, TerrainRoll))
-        CurBase:applyForce((GVel + Stand_Force + Damping_Force + Move_Force)*Mass)
+        CurBase:applyForce((CurCarry + Stand_Force + Damping_Force + Move_Force)*Mass)
         CurBase:applyAngForce((ang(angnorm(AE:pitch()), angnorm(AE:yaw()), angnorm(AE:roll()))*45 - AngVel*10)*Mass)
 
         # ---- :    ,   ----
