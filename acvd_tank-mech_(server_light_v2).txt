@@ -44,8 +44,10 @@
 # - Ground-entity carry velocity is clamped; a fast prop/platform no longer flings the mech.
 # - Carry velocity now fades out over 0.6 s when the ranger momentarily loses the ground,
 #   instead of dropping to zero (that zero-gap was the "jump forward and up" while climbing).
-# - Stand force is a capped 6x spring with no derivative term (that term pumped energy up
-#   and made the mech levitate), and vertical damping is 3.0 while grounded.
+# - Stand force is a capped 6x UP-ONLY spring (a downward term pinned the chassis to the
+#   floor on uneven ground), and vertical damping is a moderate 1.6 while grounded.
+# - Ground is probed every tick unless the mech is standing still, so the spring never
+#   reacts to a stale distance (that was the shaking while driving).
 # Tuning values and visible behaviour are otherwise unchanged.
 
 # ================= FUNCTIONS =================
@@ -522,9 +524,9 @@ if (first() | dupefinished()) {
     GndN = GndN + 1
     local DoGround = !Idle
     if (GndN >= 4) { GndN = 0 DoGround = 1 }
-    # While airborne the ground is probed every tick: a fast fall would otherwise travel
-    # ~100 units between probes and punch straight through the floor.
-    if (!On_Ground) { DoGround = 1 }
+    # Probe every tick unless the mech is sitting still on the ground. Sampling the floor at
+    # 5 Hz made the stand force react to a stale distance, which read as constant jitter.
+    if (!On_Ground | HasMoveInput) { DoGround = 1 }
 
     if (RebasePhase == 0) {
         if (changed(SwapBase) & SwapBase & NewBase & (NewBase != CurBase)) {
@@ -776,12 +778,12 @@ if (first() | dupefinished()) {
         # Height error drives the stand force. The error is dead-banded (1 unit) and its
         # rate is limited so a ranger spike cannot inject a vertical impulse; the force is
         # also capped. This removes the random "jump forward and up" while climbing.
-        local HErr = clamp(StandHeight - StandDist, -25, 25)
-        if (abs(HErr) < 1) { HErr = 0 }
+        # The spring only PUSHES UP. Pulling down when StandDist > StandHeight pinned the
+        # chassis to the floor as soon as the mech moved over uneven ground.
+        local HErr = clamp(StandHeight - StandDist, 0, 25)
+        if (HErr < 1) { HErr = 0 }
         LastHErr = HErr
-        # Plain bounded spring. No derivative term: it pumped energy upward while gravity was
-        # disabled on the ground, which made the mech slowly levitate when it drove off.
-        local Stand_Force = vec(0,0,clamp(HErr*6, -60, 60))*On_Ground
+        local Stand_Force = vec(0,0,clamp(HErr*6, 0, 60))*On_Ground
         # Lateral carry of the moving ground, with air carry-through: when the mech is
         # momentarily detached (step down/up) the previous ground velocity fades out
         # instead of dropping to zero, so it no longer launches straight up.
@@ -801,9 +803,10 @@ if (first() | dupefinished()) {
             CurCarry = vec(0)
         }
         local DampXY = HasMoveInput ? Move_Damping : Coast_Damping
-        # Heavy vertical damping on the ground: with gravity disabled there, this is what
-        # stops residual upward velocity from lifting the mech off its stance.
-        local DampZ = On_Ground ? 3.0 : 0.1
+        # Ground damping only bleeds off the lift/drop velocity that the spring and Carry
+        # velocity keep feeding. It is not a clamp: too much here froze the chassis and beat
+        # against the spring, which showed up as shaking while driving.
+        local DampZ = On_Ground ? 1.6 : 0.1
         local Damping_Force = -Vel*vec(DampXY, DampXY, DampZ)
         local MoveScale = (MoveLen2 > 0) ? CurrentMoveSpeed*MoveMag/MoveLen2 : 0
         local Move_Force = MoveVec*MoveScale
